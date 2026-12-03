@@ -218,6 +218,42 @@ namespace MudBlazor.UnitTests.Components
             cells[18].TextContent.Should().Be("C"); cells[19].TextContent.Should().Be("55"); cells[20].TextContent.Should().Be("222222");
         }
 
+        /// <summary>
+        /// A virtualized grid keeps rendering when an edit makes a row's item equal to another row's item and the rows move.
+        /// </summary>
+        [Test]
+        public async Task DataGridVirtualize_RendersItemEditedToEqualAnother()
+        {
+            var ann = new EntityWithNameKey { Name = "Ann" };
+            var bob = new EntityWithNameKey { Name = "Bob" };
+            var comp = Context.Render<MudDataGrid<EntityWithNameKey>>(p => p
+                .Add(x => x.Items, new List<EntityWithNameKey> { ann, bob })
+                .Add(x => x.Virtualize, true)
+                .Add(x => x.Columns, builder =>
+                {
+                    builder.OpenComponent<PropertyColumn<EntityWithNameKey, string>>(0);
+                    builder.AddComponentParameter(1, nameof(PropertyColumn<EntityWithNameKey, string>.Property), (Expression<Func<EntityWithNameKey, string>>)(x => x.Name));
+                    builder.CloseComponent();
+                }));
+
+            bob.Name = "Ann";
+            await comp.SetParametersAndRenderAsync(p => p.Add(x => x.Items, new List<EntityWithNameKey> { new() { Name = "Cid" }, ann, bob }));
+
+            comp.FindAll("tbody tr.mud-table-row").Select(row => row.TextContent.Trim()).Should().Equal("Cid", "Ann", "Ann");
+        }
+
+        /// <summary>
+        /// An item whose equality reads a property that can change, like an entity compared by a business key.
+        /// </summary>
+        private sealed class EntityWithNameKey
+        {
+            public string Name { get; set; } = "";
+
+            public override bool Equals(object obj) => obj is EntityWithNameKey other && other.Name == Name;
+
+            public override int GetHashCode() => Name.GetHashCode();
+        }
+
         [Test]
         public void DataGridVirtualizeSpacerElementsAreTableRows()
         {
@@ -1333,6 +1369,101 @@ namespace MudBlazor.UnitTests.Components
             // page size drop-down is not shown
             comp.FindComponents<MudSelect<string>>().Should().BeEmpty();
         }
+
+        /// <summary>
+        /// With ScrollToTopOnPageChange, changing the page or the rows per page scrolls the grid's container to its top (#11212).
+        /// </summary>
+        [Test]
+        public async Task DataGridScrollToTopOnPageChange()
+        {
+            var comp = Context.Render<DataGridPaginationTest>(self => self.Add(x => x.ScrollToTopOnPageChange, true));
+            var dataGrid = comp.FindComponent<MudDataGrid<DataGridPaginationTest.Item>>();
+
+            // The first render doesn't scroll.
+            ResetScrollTopCalls().Should().BeEmpty();
+
+            // Next page.
+            await dataGrid.FindAll(".mud-table-pagination-actions button")[2].ClickAsync();
+            dataGrid.Find(".mud-table-body td").TextContent.Trim().Should().Be("10");
+            ResetScrollTopCalls().Should().ContainSingle()
+                .Which.Arguments[0].Should().BeOfType<ElementReference>()
+                .Which.Id.Should().NotBeNullOrEmpty();
+
+            // Programmatic navigation.
+            await comp.InvokeAsync(() => dataGrid.Instance.NavigateTo(Page.First));
+            ResetScrollTopCalls().Should().HaveCount(2);
+
+            // Rows per page.
+            await comp.InvokeAsync(() => dataGrid.Instance.SetRowsPerPageAsync(4));
+            ResetScrollTopCalls().Should().HaveCount(3);
+
+            // A render without a page change doesn't scroll.
+            comp.Render();
+            ResetScrollTopCalls().Should().HaveCount(3);
+
+            // Only the vertical position is reset: scrollTo, which also sets the horizontal position, isn't used.
+            Context.JSInterop.Invocations.Should().NotContain(x => x.Identifier == "mudScrollManager.scrollTo");
+        }
+
+        /// <summary>
+        /// With ServerData, the scroll waits for the render that shows the loaded page, not the loading render of the old rows.
+        /// </summary>
+        [Test]
+        public async Task DataGridScrollToTopOnPageChangeWaitsForServerData()
+        {
+            var comp = Context.Render<DataGridServerScrollToTopTest>();
+            await comp.InvokeAsync(comp.Instance.Gate.SetResult);
+            comp.WaitForAssertion(() => comp.Find(".mud-table-body td").TextContent.Trim().Should().Be("Item 0"));
+            ResetScrollTopCalls().Should().BeEmpty();
+
+            var gate = comp.Instance.Gate;
+            await comp.FindAll(".mud-table-pagination-actions button")[2].ClickAsync();
+
+            // The second page is still loading.
+            comp.FindComponent<MudDataGrid<DataGridServerScrollToTopTest.Item>>().Instance.Loading.Should().BeTrue();
+            ResetScrollTopCalls().Should().BeEmpty();
+
+            await comp.InvokeAsync(gate.SetResult);
+            comp.WaitForAssertion(() => comp.Find(".mud-table-body td").TextContent.Trim().Should().Be("Item 10"));
+            ResetScrollTopCalls().Should().ContainSingle();
+        }
+
+        /// <summary>
+        /// Without Items or ServerData the grid renders no container, so a page change makes no scroll call.
+        /// </summary>
+        [Test]
+        public async Task DataGridScrollToTopOnPageChangeWithoutContainer()
+        {
+            var comp = Context.Render<MudDataGrid<DataGridPaginationTest.Item>>(self => self.Add(x => x.ScrollToTopOnPageChange, true));
+            comp.FindAll(".mud-table-container").Should().BeEmpty();
+
+            await comp.SetParametersAndRenderAsync(self => self.Add(x => x.CurrentPage, 1));
+
+            comp.Instance.CurrentPage.Should().Be(1);
+            ResetScrollTopCalls().Should().BeEmpty();
+        }
+
+        /// <summary>
+        /// Without ScrollToTopOnPageChange, changing the page doesn't scroll the grid.
+        /// </summary>
+        [Test]
+        public async Task DataGridDoesNotScrollToTopOnPageChangeByDefault()
+        {
+            var comp = Context.Render<DataGridPaginationTest>();
+            var dataGrid = comp.FindComponent<MudDataGrid<DataGridPaginationTest.Item>>();
+
+            await dataGrid.FindAll(".mud-table-pagination-actions button")[2].ClickAsync();
+            await comp.InvokeAsync(() => dataGrid.Instance.SetRowsPerPageAsync(4));
+
+            dataGrid.Find(".mud-table-body td").TextContent.Trim().Should().Be("0");
+            ResetScrollTopCalls().Should().BeEmpty();
+        }
+
+        /// <summary>
+        /// Returns the calls made to the scroll manager's <c>resetScrollTop</c>, which the grid invokes to scroll its rows to the top.
+        /// </summary>
+        private List<Bunit.JSRuntimeInvocation> ResetScrollTopCalls()
+            => Context.JSInterop.Invocations.Where(x => x.Identifier == "mudScrollManager.resetScrollTop").ToList();
 
         /// <summary>
         /// Tests that the "All" data grid pager option shows all items
@@ -8219,6 +8350,69 @@ namespace MudBlazor.UnitTests.Components
             var dragHandles = comp.FindAll("th button.drag-icon-options");
             dragHandles.Should().HaveCount(3);
             dragHandles.Should().AllSatisfy(handle => handle.GetAttribute("aria-label").Should().Be("Reorder column"));
+        }
+
+        /// <summary>
+        /// Insert drop zones take pointer events only during a column drag, so header buttons stay clickable (#14132).
+        /// </summary>
+        [Test]
+        public async Task DataGridDragAndDrop_InsertMode_DropZonesActiveOnlyDuringDrag()
+        {
+            var comp = Context.Render<DataGridDragAndDropTest_InsertMode>(param => param
+                .Add(p => p.DragIndicatorIcon, null));
+            var dataGrid = comp.FindComponent<MudDataGrid<DataGridDragAndDropTest_InsertMode.Model>>();
+            await comp.InvokeAsync(() => dataGrid.Instance.DropContainerHasChanged());
+
+            // When no drag is in progress, insert drop zones remain inactive so pointer-events stay disabled
+            var idleZones = dataGrid.FindAll(".grid-dropzone");
+            idleZones.Should().HaveCount(6);
+            idleZones.Should().AllSatisfy(zone => zone.ClassList.Should().NotContain("grid-dropzone-active"));
+
+            // Header column options menu remains reachable with DragIndicatorIcon=null
+            await dataGrid.FindAll("th .mud-menu button")[4].ClickAsync();
+            comp.FindAll(".mud-menu-item").Should().NotBeEmpty();
+
+            // Starting a drag activates all insert drop zones
+            await dataGrid.FindAll(".mud-drop-zone")
+                .Single(entry => entry.GetAttribute("identifier") == "HiredOn")
+                .Children[0]
+                .DragStartAsync(new DragEventArgs());
+
+            var activeZones = dataGrid.FindAll(".grid-dropzone");
+            activeZones.Should().HaveCount(6);
+            activeZones.Should().AllSatisfy(zone => zone.ClassList.Should().Contain("grid-dropzone-active"));
+
+            // Canceling the drag deactivates all insert drop zones again
+            await dataGrid.FindAll(".mud-drop-zone")
+                .Single(entry => entry.GetAttribute("identifier") == "HiredOn")
+                .Children[0]
+                .DragEndAsync(new DragEventArgs());
+
+            var canceledZones = dataGrid.FindAll(".grid-dropzone");
+            canceledZones.Should().HaveCount(6);
+            canceledZones.Should().AllSatisfy(zone => zone.ClassList.Should().NotContain("grid-dropzone-active"));
+
+            // Completing a drop onto an insert drop zone reorders columns and deactivates drop zones afterward
+            await dataGrid.FindAll(".mud-drop-zone")
+                .Single(entry => entry.GetAttribute("identifier") == "HiredOn")
+                .Children[0]
+                .DragStartAsync(new DragEventArgs());
+
+            var draggingZones = dataGrid.FindAll(".grid-dropzone");
+            draggingZones.Should().HaveCount(6);
+            draggingZones.Should().AllSatisfy(zone => zone.ClassList.Should().Contain("grid-dropzone-active"));
+
+            await dataGrid.FindAll(".mud-drop-zone")
+                .Single(entry => entry.GetAttribute("identifier") == "__mud_dg_pre__:Status")
+                .Children[0]
+                .DropAsync(new DragEventArgs());
+
+            var reorderedHeaders = dataGrid.FindAll(".sortable-column-header");
+            reorderedHeaders.Select(header => header.InnerHtml).Should().Equal("Name", "Age", "HiredOn", "Status", "Hired");
+
+            var settledZones = dataGrid.FindAll(".grid-dropzone");
+            settledZones.Should().HaveCount(6);
+            settledZones.Should().AllSatisfy(zone => zone.ClassList.Should().NotContain("grid-dropzone-active"));
         }
 
         [Test]
