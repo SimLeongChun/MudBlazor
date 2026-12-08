@@ -47,6 +47,54 @@ test("focusFirst and focusLast skip tabbables from either end", () => {
     expect(document.activeElement).toBe(byId("save"));
 });
 
+function renderCalendarPopup(markDay: boolean) {
+    document.body.innerHTML = `
+        <div id="popup">
+            <button id="year">2026</button>
+            <button id="day-10" ${markDay ? 'data-mud-initial-focus="true"' : ""}>10</button>
+        </div>`;
+    return (id: string) => document.getElementById(id)!;
+}
+
+test("focusInitial focuses the marked element", () => {
+    const byId = renderCalendarPopup(true);
+
+    elementRef.focusInitial(byId("popup"));
+
+    expect(document.activeElement).toBe(byId("day-10"));
+});
+
+test("focusInitial focuses the first tabbable when the marked element can't take focus", () => {
+    const byId = renderCalendarPopup(true);
+    // happy-dom focuses disabled and hidden elements, which a browser refuses to do.
+    spyOn(byId("day-10"), "focus").mockImplementation(() => {});
+
+    elementRef.focusInitial(byId("popup"));
+
+    expect(document.activeElement).toBe(byId("year"));
+});
+
+test("focusInitial focuses the first tabbable when nothing is marked", () => {
+    const byId = renderCalendarPopup(false);
+
+    elementRef.focusInitial(byId("popup"));
+
+    expect(document.activeElement).toBe(byId("year"));
+});
+
+test("focusLast skips hidden tabbables, such as a calendar's hidden adjacent-month days", () => {
+    document.body.innerHTML = `
+        <div id="popup">
+            <button id="year">2026</button>
+            <button id="last-day">31</button>
+            <button id="hidden-day" style="visibility: hidden">1</button>
+        </div>`;
+
+    elementRef.focusLast(document.getElementById("popup"));
+
+    expect(document.activeElement).toBe(document.getElementById("last-day"));
+});
+
 test("focusFirst and focusLast fall back to the container with too few tabbables", () => {
     const byId = renderForm();
     const form = byId("form");
@@ -57,6 +105,45 @@ test("focusFirst and focusLast fall back to the container with too few tabbables
     byId("outside").focus();
     elementRef.focusLast(form, 0, 5);
     expect(document.activeElement).toBe(form);
+});
+
+test("focus trap wraps immediately at either boundary and respects disabled sentinels (#14007)", () => {
+    document.body.innerHTML = `
+        <div id="trap" tabindex="-1">
+            <div tabindex="0"></div>
+            <div tabindex="0"></div>
+            <div tabindex="-1"></div>
+            <button id="first">First</button>
+            <button id="last">Last</button>
+            <div tabindex="0"></div>
+            <div tabindex="0"></div>
+        </div>`;
+    const trap = document.getElementById("trap")!;
+    const [top, firstBumper, fallback, first, last, lastBumper, bottom] = Array.from(trap.children) as
+        [HTMLElement, HTMLElement, HTMLElement, HTMLElement, HTMLElement, HTMLElement, HTMLElement];
+    elementRef.registerFocusTrap(trap, top, firstBumper, fallback, lastBumper, bottom);
+
+    trap.focus();
+    expect(document.activeElement).toBe(fallback);
+
+    last.focus();
+    lastBumper.focus();
+    expect(document.activeElement).toBe(first);
+
+    firstBumper.focus();
+    expect(document.activeElement).toBe(last);
+
+    last.blur();
+    lastBumper.focus();
+    expect(document.activeElement).toBe(first);
+
+    first.blur();
+    firstBumper.focus();
+    expect(document.activeElement).toBe(last);
+
+    lastBumper.tabIndex = -1;
+    lastBumper.focus();
+    expect(document.activeElement).toBe(lastBumper);
 });
 
 test("saveFocus and restoreFocus return focus to the element that had it", () => {

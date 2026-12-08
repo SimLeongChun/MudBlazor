@@ -163,6 +163,18 @@ export default class MudElementReference {
     }
 
     /**
+     * Focuses the descendant marked to take focus first, such as a calendar's selected day.
+     * Falls back to the first tabbable descendant when none is marked or the marked one can't take focus.
+     */
+    focusInitial (element: HTMLElement | null | undefined, skip = 0, min = 0) {
+        const marked = element?.querySelector<HTMLElement>("[data-mud-initial-focus]");
+        marked?.focus();
+        if (!marked || document.activeElement !== marked) {
+            this.focusFirst(element, skip, min);
+        }
+    }
+
+    /**
      * Focuses the last tabbable descendant, with optional reverse skipping.
      * Falls back to the container when not enough tabbable elements exist.
      */
@@ -175,6 +187,31 @@ export default class MudElementReference {
             else
                 tabbables[tabbables.length - skip - 1]!.focus();
         }
+    }
+
+    registerFocusTrap(root: HTMLElement, top: HTMLElement, firstBumper: HTMLElement, fallback: HTMLElement, lastBumper: HTMLElement, bottom: HTMLElement) {
+        const focusBoundary = (bumper: HTMLElement, backwards: (event: FocusEvent) => boolean) => {
+            bumper.addEventListener("focus", event => {
+                if (bumper.tabIndex < 0) return;
+
+                // Focus events must wrap in the browser before another Tab can leave the trap.
+                if (backwards(event)) {
+                    this.focusLast(root, 2, 4);
+                } else {
+                    this.focusFirst(root, 2, 4);
+                }
+            });
+        };
+
+        // Focus leaving an iframe has no related target, so only a known outside element reverses a bumper.
+        const cameFromOutside = (event: FocusEvent) =>
+            event.relatedTarget instanceof Node && !root.contains(event.relatedTarget);
+
+        focusBoundary(top, () => false);
+        focusBoundary(firstBumper, event => !cameFromOutside(event));
+        focusBoundary(lastBumper, cameFromOutside);
+        focusBoundary(bottom, () => true);
+        root.addEventListener("focus", () => fallback.focus());
     }
 
     /**
