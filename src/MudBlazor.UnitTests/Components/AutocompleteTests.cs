@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using MudBlazor.Resources;
+using MudBlazor.Services;
 using MudBlazor.UnitTests.Dummy;
 using MudBlazor.UnitTests.TestComponents.Autocomplete;
 using NUnit.Framework;
@@ -69,10 +70,16 @@ namespace MudBlazor.UnitTests.Components
                 .Add(x => x.DebounceInterval, 0)
                 .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>(["one", "two", "three"])));
 
+            keyInterceptorService.ObserversCount.Should().Be(0);
+
             await comp.Find("input").InputAsync(new ChangeEventArgs { Value = "o" });
             await provider.WaitForAssertionAsync(() => provider.FindComponents<MudListItem<string>>().Should().HaveCount(3));
 
             provider.FindComponents<MudListItem<string>>().Should().OnlyContain(x => !x.Instance.KeyboardEnabled);
+            // Opening installs one interceptor on the autocomplete itself, never one per result item.
+            keyInterceptorService.ObserversCount.Should().Be(1);
+
+            await comp.InvokeAsync(() => comp.Instance.CloseMenuAsync());
             keyInterceptorService.ObserversCount.Should().Be(0);
         }
 
@@ -709,6 +716,195 @@ namespace MudBlazor.UnitTests.Components
         }
 
         /// <summary>
+        /// Opening the menu intercepts Enter and NumpadEnter keydown so picking a suggestion does not submit a surrounding form, and closing disconnects it (#6657).
+        /// </summary>
+        [Test]
+        public async Task Autocomplete_Open_InterceptsEnterKeyDownWhileOpen()
+        {
+            var comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>(["Alabama", "Alaska"])));
+            var componentId = comp.Find("div.mud-autocomplete").Id!;
+
+            // A closed autocomplete should not attach a key interceptor.
+            Context.JSInterop.Invocations["mudKeyInterceptor.connect"].Should().BeEmpty();
+
+            await comp.Find("input").InputAsync("Ala");
+            await comp.WaitForAssertionAsync(() => comp.Instance.Open.Should().BeTrue());
+
+            var connect = Context.JSInterop.Invocations["mudKeyInterceptor.connect"]
+                .Single(x => Equals(x.Arguments[1], componentId));
+            var options = (KeyInterceptorOptions)connect.Arguments[2]!;
+            options.TargetClass.Should().Be("mud-input-slot");
+            options.Keys.Single(x => x.Key == "Enter").PreventDown.Should().Be("key+none");
+            options.Keys.Single(x => x.Key == "NumpadEnter").PreventDown.Should().Be("key+none");
+
+            await comp.Find("input").KeyUpAsync(new KeyboardEventArgs { Key = "Enter" });
+            await comp.WaitForAssertionAsync(() => comp.Instance.Open.Should().BeFalse());
+
+            Context.JSInterop.Invocations["mudKeyInterceptor.disconnect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[0], componentId));
+        }
+
+        /// <summary>
+        /// Selecting an item with Enter disconnects the key interceptor once even when ValueChanged and validation re-render mid-selection (#6657).
+        /// </summary>
+        [Test]
+        [CancelAfter(5000)]
+        public async Task Autocomplete_SelectOptionWithBoundCallbacks_DoesNotChurnKeyInterceptor()
+        {
+            var validationGate = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            string boundValue = null;
+            IRenderedComponent<MudAutocomplete<string>> comp = null;
+            comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.Value, boundValue)
+                .Add(x => x.ValueChanged, EventCallback.Factory.Create<string>(this, async v =>
+                {
+                    boundValue = v;
+                    // Mirror a @bind-Value parent re-rendering while SelectOptionAsync has _open = false.
+                    await comp.SetParametersAndRenderAsync(p => p.Add(x => x.Value, boundValue));
+                }))
+                .Add(x => x.Validation, new Func<string, Task<string>>(async _ =>
+                {
+                    if (boundValue == "Alabama" && comp.Instance.Open)
+                    {
+                        return await validationGate.Task;
+                    }
+
+                    return null;
+                }))
+                .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>(["Alabama", "Alaska"])));
+            var componentId = comp.Find("div.mud-autocomplete").Id!;
+
+            await comp.Find("input").InputAsync("Ala");
+            await comp.WaitForAssertionAsync(() => comp.Instance.Open.Should().BeTrue());
+
+            var selectTask = comp.Find("input").KeyUpAsync(new KeyboardEventArgs { Key = "Enter" });
+            // Validation pauses SelectOptionAsync after _open is restored to true while _isProcessingValue is still true.
+            comp.Render();
+
+            Context.JSInterop.Invocations["mudKeyInterceptor.connect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[1], componentId));
+            Context.JSInterop.Invocations["mudKeyInterceptor.disconnect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[0], componentId));
+
+            validationGate.SetResult(null);
+            await selectTask.WaitAsync(NUnit.Framework.TestContext.CurrentContext.CancellationToken);
+            await comp.WaitForAssertionAsync(() => comp.Instance.Open.Should().BeFalse());
+
+            boundValue.Should().Be("Alabama");
+            Context.JSInterop.Invocations["mudKeyInterceptor.connect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[1], componentId));
+            Context.JSInterop.Invocations["mudKeyInterceptor.disconnect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[0], componentId));
+        }
+
+        /// <summary>
+        /// Disposing an open autocomplete disconnects its key interceptor (#6657).
+        /// </summary>
+        [Test]
+        public async Task Autocomplete_DisposeWhileOpen_DisconnectsKeyInterceptor()
+        {
+            var comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>(["Alabama"])));
+            var componentId = comp.Find("div.mud-autocomplete").Id!;
+
+            await comp.InvokeAsync(() => comp.Instance.OpenMenuAsync());
+            comp.Instance.Open.Should().BeTrue();
+            Context.JSInterop.Invocations["mudKeyInterceptor.connect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[1], componentId));
+
+            await Context.DisposeComponentsAsync();
+
+            Context.JSInterop.Invocations["mudKeyInterceptor.disconnect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[0], componentId));
+        }
+
+        /// <summary>
+        /// Disposing while OnAfterRenderAsync is awaiting AutoFocus does not reconnect the key interceptor afterwards (#6657).
+        /// </summary>
+        [Test]
+        public async Task Autocomplete_DisposeDuringFirstRenderAutoFocus_DoesNotConnectKeyInterceptor()
+        {
+            var focusCall = Context.JSInterop.SetupVoid("Blazor._internal.domWrapper.focus", _ => true);
+            var comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.AutoFocus, true)
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>(["Alabama"])));
+            var componentId = comp.Find("div.mud-autocomplete").Id!;
+
+            await comp.InvokeAsync(() => comp.Instance.OpenMenuAsync());
+            await Context.DisposeComponentsAsync();
+
+            // Resuming the first render after disposal must not reconnect even though Open is still true.
+            focusCall.SetVoidResult();
+            await Context.Renderer.Dispatcher.InvokeAsync(() => { });
+
+            Context.JSInterop.Invocations["mudKeyInterceptor.connect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[1], componentId));
+            Context.JSInterop.Invocations["mudKeyInterceptor.disconnect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[0], componentId));
+        }
+
+        /// <summary>
+        /// Opening a popover with only NoItemsTemplate does not intercept Enter, and transitioning from items to NoItemsTemplate disconnects it (#6657).
+        /// </summary>
+        [Test]
+        public async Task Autocomplete_OpenWithNoItemsTemplate_DoesNotInterceptEnterKeyDown()
+        {
+            RenderFragment noItemsTemplate = builder => builder.AddContent(0, "No matches");
+
+            var emptyComp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.CoerceValue, true)
+                .Add(x => x.NoItemsTemplate, noItemsTemplate)
+                .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>([])));
+            var emptyComponentId = emptyComp.Find("div.mud-autocomplete").Id!;
+
+            await emptyComp.InvokeAsync(() => emptyComp.Instance.OpenMenuAsync());
+            emptyComp.Instance.Open.Should().BeTrue();
+            Context.JSInterop.Invocations.Should().NotContain(x => x.Identifier == "mudKeyInterceptor.connect" && Equals(x.Arguments[1], emptyComponentId));
+
+            var comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.CoerceValue, true)
+                .Add(x => x.NoItemsTemplate, noItemsTemplate)
+                .Add(x => x.SearchFunc, (value, _) => Task.FromResult<IEnumerable<string>>(
+                    string.IsNullOrEmpty(value) || "Alabama".Contains(value, StringComparison.OrdinalIgnoreCase) ? ["Alabama"] : [])));
+            var componentId = comp.Find("div.mud-autocomplete").Id!;
+
+            await comp.InvokeAsync(() => comp.Instance.OpenMenuAsync());
+            comp.Instance.Open.Should().BeTrue();
+            Context.JSInterop.Invocations["mudKeyInterceptor.connect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[1], componentId));
+
+            await comp.Find("input").InputAsync("zzz");
+            await comp.WaitForAssertionAsync(() =>
+                Context.JSInterop.Invocations["mudKeyInterceptor.disconnect"]
+                    .Should().ContainSingle(x => Equals(x.Arguments[0], componentId)));
+            comp.Instance.Open.Should().BeTrue();
+
+            await comp.Find("input").KeyUpAsync(new KeyboardEventArgs { Key = "Enter" });
+            comp.Instance.ReadValue.Should().Be("zzz");
+            Context.JSInterop.Invocations["mudKeyInterceptor.connect"]
+                .Should().ContainSingle(x => Equals(x.Arguments[1], componentId));
+        }
+
+        /// <summary>
+        /// KeyDownPreventDefault is forwarded to the underlying MudInput (#6657).
+        /// </summary>
+        [Test]
+        public void Autocomplete_ForwardsKeyDownPreventDefault()
+        {
+            var comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.KeyDownPreventDefault, true));
+
+            comp.FindComponent<MudInput<string>>().Instance.KeyDownPreventDefault.Should().BeTrue();
+        }
+
+        /// <summary>
         /// A value supplied during the parent's asynchronous initialization is shown once it arrives (#1235).
         /// </summary>
         [Test]
@@ -743,6 +939,65 @@ namespace MudBlazor.UnitTests.Components
             await comp.Find("input").BlurAsync();
 
             calls.Should().Be(1);
+        }
+
+        /// <summary>
+        /// Option items prevent mousedown default so clicking an option keeps focus in the input without blinking or leaving _handleNextFocus armed (#12114).
+        /// </summary>
+        [Test]
+        public async Task Autocomplete_OptionClick_PreventsMouseDownDefaultAndKeepsFocus()
+        {
+            var blurCalls = 0;
+            var provider = Context.Render<MudPopoverProvider>();
+            var comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.OpenOnFocus, true)
+                .Add(x => x.OnBlur, _ => blurCalls++)
+                .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>(["Alabama", "Alaska"])));
+
+            await comp.Find("input").FocusAsync();
+            await comp.WaitForAssertionAsync(() => comp.Instance.Open.Should().BeTrue());
+
+            var listItemElements = provider.FindAll(".mud-list > .mud-list-item");
+            listItemElements.Should().HaveCount(2);
+            listItemElements.Should().OnlyContain(item => item.HasAttribute("blazor:onmousedown:preventDefault"));
+
+            await listItemElements[1].ClickAsync();
+
+            comp.Instance.ReadValue.Should().Be("Alaska");
+            comp.Instance.Open.Should().BeFalse();
+            blurCalls.Should().Be(0);
+            Context.JSInterop.Invocations.Should().NotContain(x => x.Identifier == "Blazor._internal.domWrapper.focus");
+
+            // Because the input stayed focused, _handleNextFocus must not remain armed for the next focus event.
+            await comp.Find("input").FocusAsync();
+            await comp.WaitForAssertionAsync(() => comp.Instance.Open.Should().BeTrue());
+            await comp.Find("input").BlurAsync();
+            blurCalls.Should().Be(1);
+        }
+
+        /// <summary>
+        /// Clicking an option when the menu was opened programmatically without focus still selects the item and suppresses OpenOnFocus reopening (#12114).
+        /// </summary>
+        [Test]
+        public async Task Autocomplete_OptionClickWhileUnfocused_SelectsWithoutReopening()
+        {
+            var provider = Context.Render<MudPopoverProvider>();
+            var comp = Context.Render<MudAutocomplete<string>>(parameters => parameters
+                .Add(x => x.DebounceInterval, 0)
+                .Add(x => x.OpenOnFocus, true)
+                .Add(x => x.SearchFunc, (_, _) => Task.FromResult<IEnumerable<string>>(["Alabama", "Alaska"])));
+
+            await comp.InvokeAsync(() => comp.Instance.OpenMenuAsync());
+            comp.Instance.Open.Should().BeTrue();
+
+            await provider.FindAll(".mud-list-item")[0].ClickAsync();
+            Context.JSInterop.Invocations.Should().ContainSingle(x => x.Identifier == "Blazor._internal.domWrapper.focus");
+            // Simulate the focus event triggered by FocusAsync() when the input was not previously focused.
+            await comp.Find("input").FocusAsync();
+
+            comp.Instance.ReadValue.Should().Be("Alabama");
+            comp.Instance.Open.Should().BeFalse();
         }
 
         /// <summary>
