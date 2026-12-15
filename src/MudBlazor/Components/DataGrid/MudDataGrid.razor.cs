@@ -48,6 +48,7 @@ namespace MudBlazor
         private int _columnOrderParameterGeneration;
         private readonly HashSet<Column<T>> _columnsWithInitialOrderPlacement = [];
         internal HashSet<T> _openHierarchies;
+        private int _expandSingleRowRequest;
         private HashSet<T> _initialExpansions;
         private Func<T, bool>? _initialExpandedFunc = null;
         private Func<T, bool>? _buttonDisabledFunc = null;
@@ -367,6 +368,10 @@ namespace MudBlazor
         internal T? _previousEditingItem;
         internal bool _isEditFormOpen;
 
+        // Identifies the form save in progress.
+        // Canceling the edit clears it.
+        private object? _formSave;
+
         // converters
         private readonly IConverter<bool, bool?> _oppositeBoolConverter = Conversions.From(value => !value, (bool? value) => !value ?? true);
 
@@ -457,6 +462,7 @@ namespace MudBlazor
         /// <remarks>
         /// This event is raised instead of <see cref="CommittedItemChanges"/> and <see cref="CommittedItemChanged"/>
         /// when the edit operation is canceled.
+        /// A save that is already running when the edit is canceled still completes and raises <see cref="CommittedItemChanged"/>.
         /// In <see cref="DataGridEditMode.Form"/> mode, closing the edit dialog by clicking outside it or pressing Escape also cancels the edit.
         /// </remarks>
         [Parameter]
@@ -1028,8 +1034,13 @@ namespace MudBlazor
                 if (Groupable)
                     GroupItems();
 
-                ApplyInitialExpansionForNewItems(e);
-                await CleanupRemovedItemsAsync(e);
+                // A move lists its item as both added and removed, but the item never left the collection.
+                if (e.Action != NotifyCollectionChangedAction.Move)
+                {
+                    ApplyInitialExpansionForNewItems(e);
+                    await CleanupRemovedItemsAsync(e);
+                }
+
                 StateHasChanged();
             });
         }
@@ -1068,13 +1079,22 @@ namespace MudBlazor
             }
         }
 
-        private async Task CleanupStaleSelectionsAsync()
+        private async Task CleanupStaleSelectionsAsync(bool selectedItemsReplaced = false)
         {
             if (Selection.Count == 0 && _selectedItemState.Value is null)
                 return;
 
             var currentItems = BuildCurrentItemsSet();
             var (selectionChanged, selectedItemChanged) = PruneSelectionAndSelectedItem(currentItems);
+
+            if (selectionChanged && selectedItemsReplaced)
+            {
+                // The app passed a selection together with the new items, so publish that one.
+                // What is left of the old one would overwrite it.
+                Selection.Clear();
+                Selection.UnionWith(_selectedItemsState.Value ?? []);
+                Selection.IntersectWith(currentItems);
+            }
 
             if (!selectionChanged && !selectedItemChanged)
                 return;
@@ -1807,23 +1827,39 @@ namespace MudBlazor
                 await ClearCurrentSortings();
         }
 
-        private async Task OnItemsChangedAsync(ParameterChangedEventArgs<IEnumerable<T>?> args)
+        private async Task OnItemsChangedAsync(ParameterChangedContext context)
         {
             // Always clean up stale selections when Items is reassigned.
             // For INotifyCollectionChanged (e.g., ObservableCollection), the event handler
             // additionally handles incremental changes (add/remove without reassigning).
-            await CleanupStaleSelectionsAsync();
+            await CleanupStaleSelectionsAsync(selectedItemsReplaced: context.ParameterStates.TryGetValue(nameof(SelectedItems), out _));
             CleanupStaleHierarchyExpansions();
 
             OnPagerStateChanged();
             SetupGrouping();
-            ApplyInitialExpansionForItems(args.Value);
+            ApplyInitialExpansionForItems(Items);
             SetupCollectionChangeTracking();
         }
 
         private async Task OnSelectedItemChangedAsync(ParameterChangedEventArgs<T?> args)
         {
             if (args.Value is null)
+            {
+                // The app can assign other rows to SelectedItems in the same render, and the handler of that parameter selects them.
+                var hasOtherSelectedItems = _selectedItemsState.Value is { Count: > 0 } selectedItems && !selectedItems.SetEquals(Selection);
+
+                // With MultiSelection, SelectedItem is only the last clicked row, so clearing it leaves the selection alone.
+                if (!MultiSelection && !args.IsChildOriginatedChange && Selection.Count > 0 && !hasOtherSelectedItems)
+                {
+                    Selection.Clear();
+                    await FireSelectionChangedEventsAsync();
+                }
+
+                return;
+            }
+
+            // Deselecting or removing the selected row reports default, which for a value type is an item like 0 instead of null.
+            if (args.IsChildOriginatedChange && EqualityComparer<T>.Default.Equals(args.Value, default))
             {
                 return;
             }
@@ -1833,11 +1869,8 @@ namespace MudBlazor
                 Selection.Clear();
             }
 
-            // add new item to Selection
-            if (!Selection.Remove(args.Value))
-            {
-                Selection.Add(args.Value);
-            }
+            // A bound SelectedItem comes back after a click, when the row is already selected, so this must not toggle.
+            Selection.Add(args.Value);
 
             // Create new HashSet instance to ensure ParameterState's comparer detects changes
             await _selectedItemsState.SetValueAsync(new HashSet<T>(Selection, Comparer));
@@ -1879,13 +1912,7 @@ namespace MudBlazor
             // If user changes the ExpandSingleRow parameter, clear all open hierarchies except the first
             if (_openHierarchies.Count > 0)
             {
-                var first = _openHierarchies.First();
-                foreach (var item in _openHierarchies.Skip(1))
-                {
-                    await InvokeHierarchyVisibilityToggledAsync(new(item, false));
-                }
-                _openHierarchies.Clear();
-                _openHierarchies.Add(first);
+                await TryCollapseOtherHierarchiesAsync(_openHierarchies.First());
                 await InvokeAsync(StateHasChanged);
             }
         }
@@ -2030,6 +2057,28 @@ namespace MudBlazor
             // Rendering first showed the rows ungrouped, and the next render rebuilt every row under its group.
             GroupItems();
             StateHasChanged();
+        }
+
+        /// <summary>
+        /// Loads the rows for a sort or page that the user picked while the first load is still running, and does nothing after that load.
+        /// </summary>
+        /// <remarks>
+        /// The sorting and paging methods don't load until the first load has finished, so that columns, pagers and apps can set up the grid without extra requests.
+        /// Loading there could also block an app that restores its state before it answers the first request.
+        /// </remarks>
+        /// <param name="sortChanged">Raises <see cref="SortChanged"/>, which the sorting methods also skip during the first load.</param>
+        internal async Task ReloadDuringFirstLoadAsync(bool sortChanged)
+        {
+            if (_isFirstRendered)
+                return;
+
+            if (sortChanged)
+                await SortChanged.InvokeAsync(new Dictionary<string, SortDefinition<T>>(SortDefinitions));
+
+            await InvokeServerLoadFunc();
+
+            // These rows replace the first ones, so the grid is open even if the first request never ends.
+            _isFirstRendered = true;
         }
 
         internal void AddColumn(Column<T> column)
@@ -2250,6 +2299,8 @@ namespace MudBlazor
             filterDefinition.Id = Guid.NewGuid();
             filterDefinition.Title = column?.Title;
             filterDefinition.Column = column;
+            // A custom default filter definition can come with its own operator.
+            filterDefinition.Operator ??= column?.GetFilterOperators(FieldType.Identify(column.PropertyType)).FirstOrDefault();
             FilterDefinitions.Add(filterDefinition);
             _filterDefinitionIdToFocus = filterDefinition.Id;
             _filtersMenuVisible = true;
@@ -2566,6 +2617,7 @@ namespace MudBlazor
         {
             _editingItem = default;
             _editingSourceItem = default;
+            _formSave = null;
         }
 
         /// <summary>
@@ -2592,30 +2644,50 @@ namespace MudBlazor
         /// <returns></returns>
         internal async Task CommitItemChangesAsync()
         {
-            Debug.Assert(_editingItem is not null);
             Debug.Assert(_editForm is not null);
-            await _editForm.ValidateAsync();
-            if (!_editForm.IsValid)
+
+            // Canceling during validation and editing another row opens a new form, which this click didn't save.
+            var editForm = _editForm;
+            await editForm.ValidateAsync();
+            if (_editForm != editForm || !editForm.IsValid)
             {
                 return;
             }
 
-            if (_editingSourceItem != null)
+            // The form stays open while saving, so clicking Save again would save the same edit twice.
+            if (_formSave is not null || _editingItem is not { } editingItem || _editingSourceItem is not { } editingSourceItem)
+            {
+                return;
+            }
+
+            var save = _formSave = new object();
+            try
             {
                 if (CommittedItemChanges != null)
                 {
-                    var closeBehavior = await CommittedItemChanges(_editingItem);
+                    var closeBehavior = await CommittedItemChanges(editingItem);
 
                     if (closeBehavior == DataGridEditFormAction.KeepOpen)
                         return;
                 }
 
-                CopyProperties(_editingItem, _editingSourceItem);
+                // The changes are saved by now, so the row is updated even if the edit was canceled in the meantime.
+                CopyProperties(editingItem, editingSourceItem);
 
-                await CommittedItemChanged.InvokeAsync(_editingSourceItem);
+                await CommittedItemChanged.InvokeAsync(editingSourceItem);
 
-                ClearEditingItem();
-                _isEditFormOpen = false;
+                if (_formSave == save)
+                {
+                    ClearEditingItem();
+                    _isEditFormOpen = false;
+                }
+            }
+            finally
+            {
+                if (_formSave == save)
+                {
+                    _formSave = null;
+                }
             }
         }
 
@@ -2693,7 +2765,13 @@ namespace MudBlazor
 
             await CommittedItemChanged.InvokeAsync(editingSourceItem);
 
-            ClearEditingItem();
+            // Another row can be edited while this one is being saved, and that edit has to stay open.
+            // The callbacks can put the saved copy in the list, so editing the copy is still editing this row.
+            var comparer = Comparer ?? EqualityComparer<T>.Default;
+            if (_editingSourceItem is { } currentItem && (comparer.Equals(currentItem, editingSourceItem) || comparer.Equals(currentItem, editingItem)))
+            {
+                ClearEditingItem();
+            }
         }
 
         internal async Task OnRowClickedAsync(MouseEventArgs args, T item, int rowIndex)
@@ -2727,9 +2805,13 @@ namespace MudBlazor
         {
             if (EditTrigger == DataGridEditTrigger.OnRowClick)
             {
+                // Starting the edit again would throw away what was typed, so a click inside the row being edited doesn't restart it.
+                // Only the same instance counts, because equal items can be in different rows and a reloaded item can have new values.
+                var isEditingRow = EditMode == DataGridEditMode.Inline && _editingItem is not null && ReferenceEquals(_editingSourceItem, item);
+
                 if (EditMode == DataGridEditMode.Cell)
                     await BeginCellEditAsync(item);
-                else
+                else if (!isEditingRow)
                     await SetEditingItemAsync(item);
             }
 
@@ -2933,14 +3015,12 @@ namespace MudBlazor
             if (_isFirstRendered)
             {
                 await SortChanged.InvokeAsync(new Dictionary<string, SortDefinition<T>>(activeSortDefinitions));
+                await InvokeServerLoadFunc();
             }
 
-            if (_isFirstRendered)
-            {
-                await InvokeServerLoadFunc();
-                if (!HasServerData)
-                    StateHasChanged();
-            }
+            // The header cells set the initial sort when the first render has already read the items, so it needs another render too.
+            if (!HasServerData)
+                StateHasChanged();
         }
 
         private void VirtualItemsProviderInitialize()
@@ -2950,8 +3030,12 @@ namespace MudBlazor
                 return;
             }
 
+            var lastRequest = 0;
+            var storedRequest = 0;
+
             VirtualItemsProvider = async request =>
             {
+                var currentRequest = ++lastRequest;
                 var stateFunc = (int startIndex, int count) => new GridStateVirtualize<T>
                 {
                     StartIndex = startIndex,
@@ -2961,10 +3045,18 @@ namespace MudBlazor
                     FilterDefinitions = FilterDefinitions.ToList()
                 };
 
-                _serverData = await VirtualizeServerData(
+                var serverData = await VirtualizeServerData(
                     stateFunc(request.StartIndex, request.Count),
                     request.CancellationToken
                 );
+
+                // Requests can finish out of order, so an older request must not replace the rows of a newer one (#13943).
+                // Virtualize cancels the grid's first request, but the total, grouping and initial expansion still use its rows when it finishes first.
+                if (currentRequest > storedRequest)
+                {
+                    _serverData = serverData;
+                    storedRequest = currentRequest;
+                }
 
                 //do not reset cache, the current chunk load has been cancelled, we wait for the final load
                 if (!request.CancellationToken.IsCancellationRequested)
@@ -2973,8 +3065,8 @@ namespace MudBlazor
                 }
 
                 return new ItemsProviderResult<IndexBag<T>>(
-                    _serverData.Items.Select((item, index) => new IndexBag<T>(request.StartIndex + index, item)),
-                    _serverData.TotalItems);
+                    serverData.Items.Select((item, index) => new IndexBag<T>(request.StartIndex + index, item)),
+                    serverData.TotalItems);
             };
         }
 
@@ -3087,6 +3179,9 @@ namespace MudBlazor
         /// <param name="item">The item whose cell is being edited.</param>
         internal async Task BeginCellEditAsync(T item)
         {
+            // Cell edits are written directly to the item, so a working copy left from another edit mode is out of date.
+            _editingItem = default;
+
             // Use the grid's Comparer (same identity used for selection) so a custom comparer can distinguish otherwise-equal rows, e.g. records.
             // The first edit always starts since nothing is being edited yet.
             var comparer = Comparer ?? EqualityComparer<T>.Default;
@@ -3791,15 +3886,15 @@ namespace MudBlazor
         /// <param name="item">The item whose hierarchy visibility is to be toggled.</param>
         public async Task ToggleHierarchyVisibilityAsync(T item)
         {
-            // if ExpandSingleRow is true, clear all open hierarchies, which will immediately add the item that was clicked.
+            // With ExpandSingleRow, the other rows close before the clicked one opens.
             if (_expandSingleRowState.Value)
             {
-                var itemWasOpen = _openHierarchies.Contains(item);
-                foreach (var openedHierarchy in _openHierarchies.Where(x => x != null && !x.Equals(item)))
+                if (!await TryCollapseOtherHierarchiesAsync(item))
                 {
-                    await InvokeHierarchyVisibilityToggledAsync(new(openedHierarchy, false));
+                    return;
                 }
-                _openHierarchies.Clear();
+
+                var itemWasOpen = _openHierarchies.Remove(item);
                 _openHierarchies.Add(item);
                 if (!itemWasOpen)
                 {
@@ -3821,6 +3916,31 @@ namespace MudBlazor
             }
 
             await InvokeAsync(StateHasChanged);
+        }
+
+        /// <summary>
+        /// Collapses every open hierarchy except the one of the specified item.
+        /// </summary>
+        /// <returns><c>false</c> when another row was toggled while a callback ran, which makes this request outdated.</returns>
+        private async Task<bool> TryCollapseOtherHierarchiesAsync(T item)
+        {
+            var request = ++_expandSingleRowRequest;
+
+            // The user can toggle another row while a callback is awaited, so the loop needs its own list.
+            foreach (var openedHierarchy in _openHierarchies.Where(x => !_openHierarchies.Comparer.Equals(x, item)).ToList())
+            {
+                if (_openHierarchies.Remove(openedHierarchy))
+                {
+                    await InvokeHierarchyVisibilityToggledAsync(new(openedHierarchy, false));
+                }
+
+                if (request != _expandSingleRowRequest)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private async Task InvokeHierarchyVisibilityToggledAsync(DataGridHierarchyVisibilityToggledEventArgs<T> args)

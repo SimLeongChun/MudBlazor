@@ -145,6 +145,25 @@ namespace MudBlazor.UnitTests.Components
         }
 
         /// <summary>
+        /// A DateTimeOffset field without a Format accepts an edit to the text it displays instead of showing a conversion error.
+        /// </summary>
+        [Test]
+        public async Task TextField_DateTimeOffset_WithoutFormat_AcceptsEditedText()
+        {
+            var bound = new DateTimeOffset(2025, 11, 30, 13, 45, 12, TimeSpan.FromHours(2));
+            var comp = Context.Render<MudTextField<DateTimeOffset>>(parameters => parameters
+                .Add(x => x.Culture, CultureInfo.InvariantCulture)
+                .Bind(x => x.Value, bound, v => bound = v));
+
+            comp.Find("input").GetAttribute("value").Should().Be("11/30/2025 13:45:12 +02:00");
+            await comp.Find("input").ChangeAsync("11/30/2025 14:50:12 +02:00");
+            await comp.Find("input").BlurAsync();
+
+            comp.Instance.ConversionError.Should().BeFalse();
+            bound.Should().BeExactly(new DateTimeOffset(2025, 11, 30, 14, 50, 12, TimeSpan.FromHours(2)));
+        }
+
+        /// <summary>
         /// After ResetValidationAsync, blurring an empty required field must re-run validation and show the required error again (#11503).
         /// </summary>
         [Test]
@@ -1791,7 +1810,9 @@ namespace MudBlazor.UnitTests.Components
             // entering a valid date in the updated format clears the conversion error and formats with the new Format
             var validDate = new DateTime(2024, 8, 15);
             var validTimers = timeProvider.TimersCreated;
-            await comp.Find("input").InputAsync(new ChangeEventArgs { Value = validDate.ToString(comp.Instance.Format, CultureInfo.InvariantCulture) });
+            // The previous commit can still be re-rendering off the test thread, which replaces the input's event handler.
+            // Looking up the input and dispatching on the renderer makes the two atomic.
+            await comp.InvokeAsync(() => comp.Find("input").InputAsync(new ChangeEventArgs { Value = validDate.ToString(comp.Instance.Format, CultureInfo.InvariantCulture) }));
             await timeProvider.WaitForTimerAsync(validTimers);
             timeProvider.Advance(TimeSpan.FromMilliseconds(comp.Instance.DebounceInterval));
             comp.WaitForAssertion(() =>
@@ -1863,16 +1884,22 @@ namespace MudBlazor.UnitTests.Components
         [Test]
         // Off-context debounce dispatch can race NUnit's blocked async worker thread under parallel CPU load, so this runs serially.
         [NonParallelizable]
+        [CancelAfter(5000)]
         public async Task DebouncedTextField_RerenderBeforeQueuedCommitRuns_PreservesTypedTextAndCommits()
         {
             var timeProvider = Context.AddFakeTimeProvider();
             var elapsedTexts = new List<string>();
+            var elapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var comp = Context.Render<MudTextField<string>>(parameters => parameters
                 .Add(p => p.Value, null)
                 .Add(p => p.DebounceInterval, 300)
                 .Add(p => p.Label, "Initial")
-                .Add(p => p.OnDebounceIntervalElapsed, EventCallback.Factory.Create<string>(this, text => elapsedTexts.Add(text))));
+                .Add(p => p.OnDebounceIntervalElapsed, EventCallback.Factory.Create<string>(this, text =>
+                {
+                    elapsedTexts.Add(text);
+                    elapsed.TrySetResult();
+                })));
             var textField = comp.Instance;
 
             var timers = timeProvider.TimersCreated;
@@ -1889,12 +1916,12 @@ namespace MudBlazor.UnitTests.Components
                     .Add(p => p.Label, "Updated"));
             });
 
-            await comp.WaitForAssertionAsync(() =>
-            {
-                textField.ReadText.Should().Be("user@example.com");
-                textField.ReadValue.Should().Be("user@example.com");
-                elapsedTexts.Should().Equal("user@example.com");
-            });
+            // The elapsed callback runs after the commit's last render, so a render wait could miss it.
+            await elapsed.Task.WaitAsync(NUnit.Framework.TestContext.CurrentContext.CancellationToken);
+
+            textField.ReadText.Should().Be("user@example.com");
+            textField.ReadValue.Should().Be("user@example.com");
+            elapsedTexts.Should().Equal("user@example.com");
         }
 
         /// <summary>
@@ -1903,14 +1930,20 @@ namespace MudBlazor.UnitTests.Components
         [Test]
         // Off-context debounce dispatch can race NUnit's blocked async worker thread under parallel CPU load, so this runs serially.
         [NonParallelizable]
+        [CancelAfter(5000)]
         public async Task DebouncedTextField_NewInputBeforeQueuedCommitRuns_IgnoresStaleQueuedCommit()
         {
             var timeProvider = Context.AddFakeTimeProvider();
             var elapsedTexts = new List<string>();
+            var elapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var comp = Context.Render<MudTextField<string>>(parameters => parameters
                 .Add(p => p.DebounceInterval, 300)
-                .Add(p => p.OnDebounceIntervalElapsed, EventCallback.Factory.Create<string>(this, text => elapsedTexts.Add(text))));
+                .Add(p => p.OnDebounceIntervalElapsed, EventCallback.Factory.Create<string>(this, text =>
+                {
+                    elapsedTexts.Add(text);
+                    elapsed.TrySetResult();
+                })));
             var textField = comp.Instance;
 
             var timers = timeProvider.TimersCreated;
@@ -1933,11 +1966,11 @@ namespace MudBlazor.UnitTests.Components
             elapsedTexts.Should().BeEmpty();
 
             timeProvider.Advance(TimeSpan.FromMilliseconds(300));
-            await comp.WaitForAssertionAsync(() =>
-            {
-                textField.ReadValue.Should().Be("second");
-                elapsedTexts.Should().Equal("second");
-            });
+            // The elapsed callback runs after the commit's last render, so a render wait could miss it.
+            await elapsed.Task.WaitAsync(NUnit.Framework.TestContext.CurrentContext.CancellationToken);
+
+            textField.ReadValue.Should().Be("second");
+            elapsedTexts.Should().Equal("second");
         }
 
         /// <summary>

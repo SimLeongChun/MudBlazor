@@ -1037,7 +1037,11 @@ namespace MudBlazor
             await GetAllReferenceSizes();
             GetAllTabsSize();
             _tabBarContentSize = GetTabBarContentSize();
+
+            var buttonsWereShown = _showScrollButtons;
             SetScrollButtonVisibility();
+            // The buttons take space from the tabs, so measure again once they have rendered.
+            _redraw |= _showScrollButtons && !buttonsWereShown;
         }
 
         /// <summary>
@@ -1094,7 +1098,12 @@ namespace MudBlazor
             var results = await Task.WhenAll(tasks);
             foreach (var result in results)
             {
-                _tabSizes.TryAdd(result.panelRef, result.rect);
+                // Layout rounds can overlap, and the browser answers them in order, so the latest size wins.
+                // A call that times out answers late with an empty size, which must not replace a real one.
+                if (result.rect is { Width: > 0, Height: > 0 })
+                {
+                    _tabSizes[result.panelRef] = result.rect;
+                }
             }
         }
 
@@ -1402,7 +1411,8 @@ namespace MudBlazor
         /// </summary>
         private async Task MoveFocusToPreviousTab(MudTabPanel currentPanel)
         {
-            var enabledPanels = _panels.Where(p => !IsPanelDisabled(p)).ToList();
+            // The current tab keeps its place even when it's disabled or hidden, so focus moves to its neighbor.
+            var enabledPanels = _panels.Where(p => p == currentPanel || (p.Visible && !IsPanelDisabled(p))).ToList();
             if (enabledPanels.Count <= 1) return;
 
             var currentIndex = enabledPanels.IndexOf(currentPanel);
@@ -1417,7 +1427,8 @@ namespace MudBlazor
         /// </summary>
         private async Task MoveFocusToNextTab(MudTabPanel currentPanel)
         {
-            var enabledPanels = _panels.Where(p => !IsPanelDisabled(p)).ToList();
+            // The current tab keeps its place even when it's disabled or hidden, so focus moves to its neighbor.
+            var enabledPanels = _panels.Where(p => p == currentPanel || (p.Visible && !IsPanelDisabled(p))).ToList();
             if (enabledPanels.Count <= 1) return;
 
             var currentIndex = enabledPanels.IndexOf(currentPanel);

@@ -1870,6 +1870,72 @@ namespace MudBlazor.UnitTests.Components
         }
 
         /// <summary>
+        /// Ctrl+A on a closed multi-select keeps the selection, before the list has been opened and after it closes again.
+        /// </summary>
+        [Test]
+        public async Task MultiSelect_CtrlAWhileClosed_KeepsSelection()
+        {
+            var keys = Context.AddKeyInterceptorService();
+            var provider = Context.Render<MudPopoverProvider>();
+            var select = Context.Render<MudSelect<string>>(parameters => parameters
+                .Add(x => x.MultiSelection, true)
+                .Add(x => x.SelectedValues, ["Espresso", "Latte"])
+                .Add(x => x.ChildContent, builder =>
+                {
+                    foreach (var value in new[] { "Espresso", "Latte", "Cortado" })
+                    {
+                        builder.OpenComponent<MudSelectItem<string>>(0);
+                        builder.AddComponentParameter(1, nameof(MudSelectItem<string>.Value), value);
+                        builder.CloseComponent();
+                    }
+                }));
+
+            await PressAsync(select, keys, "a", ctrlKey: true);
+            select.Instance.GetState(x => x.SelectedValues).Should().BeEquivalentTo(["Espresso", "Latte"]);
+
+            await PressAsync(select, keys, " ");
+            await provider.WaitForAssertionAsync(() => provider.FindAll("div.mud-list-item").Should().HaveCount(3));
+            await PressAsync(select, keys, "Escape");
+            await provider.WaitForAssertionAsync(() => provider.FindAll("div.mud-list-item").Should().BeEmpty());
+
+            await PressAsync(select, keys, "A", ctrlKey: true);
+            select.Instance.GetState(x => x.SelectedValues).Should().BeEquivalentTo(["Espresso", "Latte"]);
+        }
+
+        /// <summary>
+        /// Selecting all in an open list that has no options yet, or only a disabled one that says so, keeps the selection, with Ctrl+A and with the Select all option.
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task MultiSelect_SelectAllWithoutOptions_KeepsSelection(bool withLoadingOption)
+        {
+            var keys = Context.AddKeyInterceptorService();
+            var provider = Context.Render<MudPopoverProvider>();
+            var select = Context.Render<MudSelect<string>>(parameters => parameters
+                .Add(x => x.MultiSelection, true)
+                .Add(x => x.SelectAll, true)
+                .Add(x => x.SelectedValues, ["Espresso", "Latte"])
+                .Add(x => x.ChildContent, builder =>
+                {
+                    if (withLoadingOption)
+                    {
+                        builder.OpenComponent<MudSelectItem<string>>(0);
+                        builder.AddComponentParameter(1, nameof(MudSelectItem<string>.Value), "Loading");
+                        builder.AddComponentParameter(2, nameof(MudSelectItem<string>.Disabled), true);
+                        builder.CloseComponent();
+                    }
+                }));
+            await PressAsync(select, keys, " ");
+            await provider.WaitForAssertionAsync(() => provider.FindAll("div.mud-list-item").Should().HaveCount(withLoadingOption ? 2 : 1));
+
+            await PressAsync(select, keys, "a", ctrlKey: true);
+            select.Instance.GetState(x => x.SelectedValues).Should().BeEquivalentTo(["Espresso", "Latte"]);
+
+            await provider.Find("div.mud-list-item").ClickAsync();
+            select.Instance.GetState(x => x.SelectedValues).Should().BeEquivalentTo(["Espresso", "Latte"]);
+        }
+
+        /// <summary>
         /// In a multi-select, arrow, Home and End keys only move the highlight, and Enter toggles the highlighted option while the menu stays open.
         /// </summary>
         [Test]
@@ -2652,6 +2718,93 @@ namespace MudBlazor.UnitTests.Components
         }
 
         /// <summary>
+        /// Removing an option from a list without <c>@key</c> reuses the option components, and the input still shows the selected option's content.
+        /// </summary>
+        [Test]
+        public async Task Select_EarlierOptionRemoved_KeepsSelectedContent()
+        {
+            var options = new List<string> { "Espresso", "Latte", "Cortado" };
+            var comp = Context.Render<MudSelect<string>>(parameters => parameters
+                .Add(x => x.Value, "Cortado")
+                .Add(x => x.ChildContent, OptionsWithoutKeys(options)));
+            comp.Find("div.mud-input-slot").TextContent.Should().Contain("Cortado option");
+
+            options.Remove("Espresso");
+            await comp.SetParametersAndRenderAsync(parameters => parameters.Add(x => x.Dense, true));
+
+            comp.Find("div.mud-input-slot").TextContent.Should().Contain("Cortado option");
+        }
+
+        /// <summary>
+        /// When the selected option itself is removed, the input falls back to the value instead of the removed option's content.
+        /// </summary>
+        [Test]
+        public async Task Select_SelectedOptionRemoved_DropsItsContent()
+        {
+            var options = new List<string> { "Espresso", "Latte", "Cortado" };
+            var comp = Context.Render<MudSelect<string>>(parameters => parameters
+                .Add(x => x.Value, "Cortado")
+                .Add(x => x.ChildContent, OptionsWithoutKeys(options)));
+
+            options.Remove("Cortado");
+            await comp.SetParametersAndRenderAsync(parameters => parameters.Add(x => x.Dense, true));
+            await comp.SetParametersAndRenderAsync(parameters => parameters.Add(x => x.Dense, false));
+
+            comp.Find("div.mud-input-slot").TextContent.Should().NotContain("Cortado option");
+            comp.Find("input").GetAttribute("value").Should().Be("Cortado");
+        }
+
+        /// <summary>
+        /// Reloading a keyed list replaces the option components while their values stay the same, and the input still shows the selected option's content.
+        /// </summary>
+        [Test]
+        public async Task Select_KeyedOptionsReloaded_KeepsSelectedContent()
+        {
+            var keys = new Dictionary<string, object> { ["Espresso"] = new(), ["Latte"] = new() };
+            var comp = Context.Render<MudSelect<string>>(parameters => parameters
+                .Add(x => x.Value, "Latte")
+                .Add(x => x.ChildContent, builder =>
+                {
+                    foreach (var (option, key) in keys)
+                    {
+                        builder.OpenComponent<MudSelectItem<string>>(0);
+                        builder.SetKey(key);
+                        builder.AddComponentParameter(1, nameof(MudSelectItem<string>.Value), option);
+                        builder.AddComponentParameter(2, nameof(MudSelectItem<string>.ChildContent), (RenderFragment)(content => content.AddContent(0, $"{option} option")));
+                        builder.CloseComponent();
+                    }
+                }));
+
+            keys = new Dictionary<string, object> { ["Espresso"] = new(), ["Latte"] = new() };
+            await comp.SetParametersAndRenderAsync(parameters => parameters.Add(x => x.Dense, true));
+            await comp.SetParametersAndRenderAsync(parameters => parameters.Add(x => x.Dense, false));
+
+            comp.Find("div.mud-input-slot").TextContent.Should().Contain("Latte option");
+        }
+
+        /// <summary>
+        /// Removing an option from an open list without <c>@key</c> leaves the remaining options able to take the highlight.
+        /// </summary>
+        [Test]
+        public async Task MultiSelect_EarlierOptionRemovedWhileOpen_HighlightsClickedOption()
+        {
+            var options = new List<string> { "Espresso", "Latte", "Cortado" };
+            var provider = Context.Render<MudPopoverProvider>();
+            var comp = Context.Render<MudSelect<string>>(parameters => parameters
+                .Add(x => x.MultiSelection, true)
+                .Add(x => x.ChildContent, OptionsWithoutKeys(options)));
+            await comp.InvokeAsync(() => comp.Instance.OpenMenu());
+            await provider.WaitForAssertionAsync(() => provider.FindAll("div.mud-list-item").Should().HaveCount(3));
+
+            options.Remove("Espresso");
+            await comp.SetParametersAndRenderAsync(parameters => parameters.Add(x => x.Dense, true));
+            await provider.WaitForAssertionAsync(() => provider.FindAll("div.mud-list-item").Should().HaveCount(2));
+            await provider.FindAll("div.mud-list-item")[1].ClickAsync();
+
+            await provider.WaitForAssertionAsync(() => provider.FindAll("div.mud-list-item")[1].ClassList.Should().Contain("mud-selected-item"));
+        }
+
+        /// <summary>
         /// The input is a combobox that controls a multiselectable listbox and tracks the highlighted option.
         /// </summary>
         [Test]
@@ -3000,6 +3153,20 @@ namespace MudBlazor.UnitTests.Components
             await provider.Find("div.mud-list-item").ClickAsync();
             await comp.WaitForAssertionAsync(() => comp.Instance.ReadValue.Should().Be(1));
         }
+
+        /// <summary>
+        /// Renders an option with its own content for each entry in <paramref name="options"/>, without <c>@key</c>.
+        /// </summary>
+        private static RenderFragment OptionsWithoutKeys(List<string> options) => builder =>
+        {
+            foreach (var option in options)
+            {
+                builder.OpenComponent<MudSelectItem<string>>(0);
+                builder.AddComponentParameter(1, nameof(MudSelectItem<string>.Value), option);
+                builder.AddComponentParameter(2, nameof(MudSelectItem<string>.ChildContent), (RenderFragment)(content => content.AddContent(0, $"{option} option")));
+                builder.CloseComponent();
+            }
+        };
 
         /// <summary>
         /// Opens the select with a primary-button press and waits for its options to render.

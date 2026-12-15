@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq.Expressions;
+using System.Numerics;
 using Microsoft.AspNetCore.Components;
 using MudBlazor.Interfaces;
 using MudBlazor.State;
@@ -570,9 +571,15 @@ namespace MudBlazor
         {
             get
             {
-                return TypeIdentifier.IsNumber(PropertyType);
+                // Number cells are formatted and edited as a double, which would round a BigInteger, so it takes the path of types without a built-in editor.
+                return TypeIdentifier.IsNumber(PropertyType) && PropertyType != typeof(BigInteger) && PropertyType != typeof(BigInteger?);
             }
         }
+
+        /// <summary>
+        /// The smallest and largest number the built-in number editor accepts, or <c>null</c> for no limit.
+        /// </summary>
+        internal virtual (double? Min, double? Max) numberLimits => (null, null);
 
         internal bool hideable
         {
