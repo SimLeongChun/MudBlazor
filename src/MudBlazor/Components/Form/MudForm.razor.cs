@@ -16,6 +16,7 @@ namespace MudBlazor
         private bool _valid = true;
         private bool _touched = false;
         private ITimer? _timer;
+        private ITimer? _validityTimer;
         // Default is true, we need the form children to render
         private bool _shouldRender = true;
         // A non-immediate input commits its value on change, which the browser delivers between keydown and keyup, so Enter is handled on keyup.
@@ -238,6 +239,10 @@ namespace MudBlazor
         protected HashSet<string> _errors = [];
         private bool _disposed;
 
+        // Null when no evaluation is pending, true while every pending one comes from a removed field.
+        // Those recompute IsValid and Errors but leave IsTouched as it was, because removing a field is not a reset.
+        private bool? _keepTouched;
+
         protected bool GetDisabledState() => Disabled || ParentDisabled;
 
         protected bool GetReadOnlyState() => ReadOnly || ParentReadOnly;
@@ -246,13 +251,18 @@ namespace MudBlazor
 
         protected async Task OnEvaluateForm()
         {
+            var keepTouched = _keepTouched == true;
+            _keepTouched = null;
             _errors.Clear();
             foreach (var error in _formControls.SelectMany(control => control.ValidationErrors))
                 _errors.Add(error);
             var valid = EvaluateIsValid();
 
             var oldTouched = _touched;
-            _touched = _formControls.Any(x => x.Touched);
+            if (!keepTouched)
+            {
+                _touched = _formControls.Any(x => x.Touched);
+            }
             try
             {
                 _shouldRender = false;
@@ -425,8 +435,10 @@ namespace MudBlazor
             IsValidChanged.InvokeAsync(IsValid).CatchAndLog();
         }
 
-        private void EvaluateForm(bool debounce = true)
+        private void EvaluateForm(bool debounce = true, bool keepTouched = false)
         {
+            // A pending evaluation from anything else still recomputes IsTouched when a removal joins it.
+            _keepTouched = keepTouched && _keepTouched is not false;
             _timer?.Dispose();
             if (debounce && ValidationDelay > 0)
                 _timer = TimeProvider.CreateTimer(OnTimerComplete, null, TimeSpan.FromMilliseconds(ValidationDelay), Timeout.InfiniteTimeSpan);
@@ -471,7 +483,7 @@ namespace MudBlazor
             // A removed field can hold the only error or the only empty required value, so validity must be recomputed without it.
             if (formControl.HasErrors || formControl.Required)
             {
-                EvaluateForm();
+                EvaluateForm(keepTouched: true);
             }
         }
 
@@ -480,6 +492,32 @@ namespace MudBlazor
         /// </summary>
         /// <param name="formControl"></param>
         void IForm.Update(IFormComponent formControl) => EvaluateForm();
+
+        void IForm.UpdateValidity(IFormComponent formControl)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            // Code can fill one field and empty another in the same render, so wait for that to finish even without a delay.
+            _validityTimer?.Dispose();
+            _validityTimer = TimeProvider.CreateTimer(_ => InvokeAsync(RefreshIsValid).CatchAndLog(), null, TimeSpan.FromMilliseconds(Math.Max(0, ValidationDelay)), Timeout.InfiniteTimeSpan);
+        }
+
+        // Unlike OnEvaluateForm, this leaves IsTouched alone, because code and not the user changed a field.
+        private void RefreshIsValid()
+        {
+            try
+            {
+                _shouldRender = false;
+                SetIsValid(EvaluateIsValid());
+            }
+            finally
+            {
+                _shouldRender = true;
+            }
+        }
 
         private Dictionary<string, object?> GetAttributes()
         {
@@ -544,6 +582,7 @@ namespace MudBlazor
             {
                 _disposed = true;
                 _timer?.Dispose();
+                _validityTimer?.Dispose();
                 if (ParentMudForm != null)
                 {
                     ParentMudForm.ChildForms.Remove(this);

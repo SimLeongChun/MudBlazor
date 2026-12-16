@@ -372,6 +372,13 @@ namespace MudBlazor
         // Canceling the edit clears it.
         private object? _formSave;
 
+        // Identifies the inline save in progress.
+        // Canceling the edit or editing another row clears it, so that row can be saved in the meantime.
+        private object? _inlineSave;
+
+        // The inline save that was still being validated when the edit was canceled, so it must not save anything.
+        private object? _canceledInlineSave;
+
         // converters
         private readonly IConverter<bool, bool?> _oppositeBoolConverter = Conversions.From(value => !value, (bool? value) => !value ?? true);
 
@@ -2618,6 +2625,7 @@ namespace MudBlazor
             _editingItem = default;
             _editingSourceItem = default;
             _formSave = null;
+            _inlineSave = null;
         }
 
         /// <summary>
@@ -2738,6 +2746,7 @@ namespace MudBlazor
         /// The row's editors are validated first, and the commit is abandoned when any of them reports an error.
         /// Use the <see cref="CommittedItemChanges"/> callback for validation the editors cannot express.
         /// Return <see cref="DataGridEditFormAction.KeepOpen"/> to prevent the commit and keep the row in edit mode.
+        /// Calling this again while the row is being validated or saved does nothing.
         /// </remarks>
         /// <returns>A task that represents the asynchronous operation.</returns>
         public async Task CommitInlineEditAsync()
@@ -2745,32 +2754,47 @@ namespace MudBlazor
             if (EditMode != DataGridEditMode.Inline || _editingItem is not { } editingItem || _editingSourceItem is not { } editingSourceItem)
                 return;
 
-            // Mirror Form mode, which validates before copying anything back to the source item.
-            // Errors is read instead of IsValid because that getter starts a second, unawaited validation pass which would clear the errors this one just collected.
-            await _inlineEditValidator.ValidateAsync();
-            if (_inlineEditValidator.Errors.Length > 0)
+            // The row stays open while saving, so clicking Save again would save the same edit twice.
+            if (_inlineSave is not null)
                 return;
 
-            // Allow consumer to validate/persist
-            if (CommittedItemChanges != null)
+            var save = _inlineSave = new object();
+            try
             {
-                var closeBehavior = await CommittedItemChanges(editingItem);
-
-                if (closeBehavior == DataGridEditFormAction.KeepOpen)
+                // Mirror Form mode, which validates before copying anything back to the source item.
+                // Errors is read instead of IsValid because that getter starts a second, unawaited validation pass which would clear the errors this one just collected.
+                await _inlineEditValidator.ValidateAsync();
+                if (_canceledInlineSave == save || _inlineEditValidator.Errors.Length > 0)
                     return;
+
+                // Allow consumer to validate/persist
+                if (CommittedItemChanges != null)
+                {
+                    var closeBehavior = await CommittedItemChanges(editingItem);
+
+                    if (closeBehavior == DataGridEditFormAction.KeepOpen)
+                        return;
+                }
+
+                // Copy values from editing copy back to source
+                CopyProperties(editingItem, editingSourceItem);
+
+                await CommittedItemChanged.InvokeAsync(editingSourceItem);
+
+                // Another row can be edited while this one is being saved, and that edit has to stay open.
+                // The callbacks can put the saved copy in the list, so editing the copy is still editing this row.
+                var comparer = Comparer ?? EqualityComparer<T>.Default;
+                if (_editingSourceItem is { } currentItem && (comparer.Equals(currentItem, editingSourceItem) || comparer.Equals(currentItem, editingItem)))
+                {
+                    ClearEditingItem();
+                }
             }
-
-            // Copy values from editing copy back to source
-            CopyProperties(editingItem, editingSourceItem);
-
-            await CommittedItemChanged.InvokeAsync(editingSourceItem);
-
-            // Another row can be edited while this one is being saved, and that edit has to stay open.
-            // The callbacks can put the saved copy in the list, so editing the copy is still editing this row.
-            var comparer = Comparer ?? EqualityComparer<T>.Default;
-            if (_editingSourceItem is { } currentItem && (comparer.Equals(currentItem, editingSourceItem) || comparer.Equals(currentItem, editingItem)))
+            finally
             {
-                ClearEditingItem();
+                if (_inlineSave == save)
+                {
+                    _inlineSave = null;
+                }
             }
         }
 
@@ -3079,6 +3103,7 @@ namespace MudBlazor
             if (ReadOnly) return;
 
             _editingSourceItem = item;
+            _inlineSave = null;
             EditingCanceledEvent?.Invoke();
             _previousEditingItem = _editingItem;
 
@@ -3109,15 +3134,28 @@ namespace MudBlazor
             {
                 // Box value types once so PropertyInfo.SetValue mutates the returned copy rather than a discarded temporary box.
                 object boxedClone = clone;
+                var constructorParameters = GetJsonConstructorParameters();
 
                 // System.Text.Json omits properties with non-public accessors (without [JsonInclude]) and [JsonIgnore] properties when their condition matches.
                 // Restore those omitted properties onto the working clone so read-only columns render them during editing and committing does not overwrite them with defaults (#6327).
                 foreach (var property in _properties)
                 {
-                    if (IsCopyableProperty(property) && TryGetOmittedSystemTextJsonValue(property, item, out var value))
+                    if (!IsCopyableProperty(property))
+                        continue;
+
+                    object? value;
+                    try
                     {
-                        property.SetValue(boxedClone, value);
+                        if (!TryGetOmittedSystemTextJsonValue(property, item, constructorParameters, out value))
+                            continue;
                     }
+                    catch (TargetInvocationException)
+                    {
+                        // A getter that throws, such as an EF Core lazy-loading navigation after its DbContext is disposed, keeps the clone's value as it did before #6327 was fixed.
+                        continue;
+                    }
+
+                    property.SetValue(boxedClone, value);
                 }
 
                 return (T)boxedClone;
@@ -3140,7 +3178,7 @@ namespace MudBlazor
         private static bool IsCopyableProperty(PropertyInfo property)
             => property.CanRead && property.CanWrite && property.GetIndexParameters().Length == 0;
 
-        private static bool TryGetOmittedSystemTextJsonValue(PropertyInfo property, T item, out object? value)
+        private static bool TryGetOmittedSystemTextJsonValue(PropertyInfo property, T item, ParameterInfo[] constructorParameters, out object? value)
         {
             // Check [JsonIgnore] with inherit: false to match System.Text.Json (an override without [JsonIgnore] is serialized).
             var ignoreCondition = property.GetCustomAttribute<JsonIgnoreAttribute>(inherit: false)?.Condition;
@@ -3151,7 +3189,10 @@ namespace MudBlazor
             }
 
             // IsCopyableProperty guarantees both GetMethod and SetMethod are non-null.
-            if ((!property.GetMethod!.IsPublic || !property.SetMethod!.IsPublic) && !property.IsDefined(typeof(JsonIncludeAttribute), inherit: false))
+            // System.Text.Json also reads a property whose setter is not public through a constructor parameter with the same name and type.
+            var isSetBySystemTextJson = property.SetMethod!.IsPublic
+                || constructorParameters.Any(p => string.Equals(p.Name, property.Name, StringComparison.OrdinalIgnoreCase) && p.ParameterType == property.PropertyType);
+            if ((!property.GetMethod!.IsPublic || !isSetBySystemTextJson) && !property.IsDefined(typeof(JsonIncludeAttribute), inherit: false))
             {
                 value = property.GetValue(item);
                 return true;
@@ -3168,6 +3209,24 @@ namespace MudBlazor
 
             value = null;
             return false;
+        }
+
+        // Picks the constructor the way System.Text.Json does: [JsonConstructor], else a public parameterless one, else the only public one.
+        [UnconditionalSuppressMessage("Trimming", "IL2090", Justification = "Only used with SystemTextJsonDeepCloneStrategy<T>, which needs the same constructors to deserialize T and is not trim safe.")]
+        private static ParameterInfo[] GetJsonConstructorParameters()
+        {
+            var constructors = typeof(T).GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var constructor = constructors.FirstOrDefault(c => c.IsDefined(typeof(JsonConstructorAttribute), inherit: false));
+
+            // Structs without [JsonConstructor] are created with their default constructor.
+            if (constructor is null && !typeof(T).IsValueType)
+            {
+                var publicConstructors = constructors.Where(c => c.IsPublic).ToArray();
+                constructor = publicConstructors.FirstOrDefault(c => c.GetParameters().Length == 0)
+                    ?? (publicConstructors.Length == 1 ? publicConstructors[0] : null);
+            }
+
+            return constructor?.GetParameters() ?? [];
         }
 
         private static bool IsDefaultValueType(Type propertyType, object value)
@@ -3196,6 +3255,7 @@ namespace MudBlazor
         /// </summary>
         public async Task CancelEditingItemAsync()
         {
+            _canceledInlineSave = _inlineSave;
             EditingCanceledEvent?.Invoke();
             await CanceledEditingItem.InvokeAsync(_editingItem);
             ClearEditingItem();
