@@ -41,8 +41,8 @@ namespace MudBlazor
                 .AddClass("mud-list-item-gutters", GetGutters())
                 .AddClass("mud-list-item-clickable", GetClickable())
                 .AddClass("mud-ripple", Ripple && GetClickable())
-                .AddClass($"mud-selected-item mud-{MudList?.Color.ToStringFast(true)}-text", !MultiSelection && _selected && !GetDisabled())
-                .AddClass($"mud-{MudList?.Color.ToStringFast(true)}-hover", !MultiSelection && _selected && !GetDisabled())
+                .AddClass(!MultiSelection && _selected && !GetDisabled(), $"mud-selected-item mud-{MudList?.Color.ToStringFast(true)}-text")
+                .AddClass(!MultiSelection && _selected && !GetDisabled(), $"mud-{MudList?.Color.ToStringFast(true)}-hover")
                 .AddClass("mud-list-item-disabled", GetDisabled())
                 .AddClass(Class)
                 .Build();
@@ -69,7 +69,7 @@ namespace MudBlazor
         /// The secondary text displayed.
         /// </summary>
         /// <remarks>
-        /// This text is displayed under <see cref="Text"/>, in a smaller size.
+        /// This text is displayed under <see cref="Text"/> or <see cref="ChildContent"/>, in a smaller size.
         /// </remarks>
         [Parameter]
         [Category(CategoryTypes.List.Behavior)]
@@ -629,7 +629,7 @@ namespace MudBlazor
             builder.AddAttribute(5, "aria-expanded", GetAriaExpanded());
             builder.AddAttribute(6, "class", Classname);
             builder.AddAttribute(7, "style", Style);
-            builder.AddMultipleAttributes(8, UserAttributes!);
+            builder.AddMultipleAttributes(8, UserAttributesOrNull!);
             builder.AddAttribute(9, "onclick", EventCallback.Factory.Create<MouseEventArgs>(this, OnClickHandlerAsync));
             builder.AddAttribute(10, "onfocus", EventCallback.Factory.Create<FocusEventArgs>(this, OnFocusAsync));
             builder.AddAttribute(11, "onkeydown", EventCallback.Factory.Create<KeyboardEventArgs>(this, HandleKeyDownAsync));
